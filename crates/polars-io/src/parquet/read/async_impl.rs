@@ -21,6 +21,7 @@ use crate::parquet::metadata::FileMetadataRef;
 pub struct ParquetObjectStore {
     store: PolarsObjectStore,
     path: ObjectPath,
+    version: Option<PlSmallStr>,
     metadata: Option<FileMetadataRef>,
     schema: Option<ArrowSchemaRef>,
     decryption_properties: Option<Arc<FileDecryptionProperties>>,
@@ -32,12 +33,18 @@ impl ParquetObjectStore {
         options: Option<&CloudOptions>,
         metadata: Option<FileMetadataRef>,
     ) -> PolarsResult<Self> {
-        let (CloudLocation { prefix, .. }, store) = build_object_store(uri, options, false).await?;
+        let (
+            CloudLocation {
+                prefix, version, ..
+            },
+            store,
+        ) = build_object_store(uri, options, false).await?;
         let path = object_path_from_str(&prefix)?;
 
         Ok(ParquetObjectStore {
             store,
             path,
+            version,
             metadata,
             schema: None,
             decryption_properties: None,
@@ -59,7 +66,8 @@ impl ParquetObjectStore {
     /// Fetch and memoize the metadata of the parquet file.
     pub async fn get_metadata(&mut self) -> PolarsResult<&FileMetadataRef> {
         if self.metadata.is_none() {
-            let footer = fetch_footer_bytes(&self.store, &self.path).await?;
+            let footer =
+                fetch_footer_bytes(&self.store, &self.path, self.version.as_deref()).await?;
             self.metadata = Some(Arc::new(deserialize_metadata(
                 footer,
                 self.decryption_properties.as_ref(),
@@ -71,7 +79,7 @@ impl ParquetObjectStore {
     /// Decode only `FileMetaData.num_rows` from the remote footer.
     /// Not memoized. Used by `RowCounts` resolve mode.
     pub async fn num_rows_only(&mut self) -> PolarsResult<i64> {
-        let footer = fetch_footer_bytes(&self.store, &self.path).await?;
+        let footer = fetch_footer_bytes(&self.store, &self.path, self.version.as_deref()).await?;
         Ok(deserialize_num_rows(
             footer,
             self.decryption_properties.as_ref(),
@@ -113,11 +121,17 @@ fn read_i32le(reader: &mut &[u8]) -> Option<i32> {
 async fn fetch_footer_bytes(
     store: &PolarsObjectStore,
     path: &ObjectPath,
+    version: Option<&str>,
 ) -> PolarsResult<Buffer<u8>> {
     let out_of_spec = |msg: &str| ParquetError::OutOfSpec(msg.to_string());
 
     let (prefetched, file_byte_length) = store
-        .get_suffix(path, cloud_footer_read_size(), FetchConfig::random_access())
+        .get_suffix(
+            path,
+            version,
+            cloud_footer_read_size(),
+            FetchConfig::random_access(),
+        )
         .await?;
 
     if prefetched.len() < FOOTER_SIZE as usize {
@@ -157,6 +171,7 @@ async fn fetch_footer_bytes(
     store
         .get_range(
             path,
+            version,
             file_byte_length
                 .checked_sub(footer_len)
                 .ok_or_else(|| out_of_spec("not enough bytes to contain parquet footer"))?

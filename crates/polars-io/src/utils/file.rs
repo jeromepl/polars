@@ -238,7 +238,15 @@ async fn new_cloud_writer(
     use crate::cloud::object_path_from_str;
 
     let (cloud_location, object_store) =
-        crate::cloud::build_object_store(path, cloud_options, false).await?;
+        crate::cloud::build_object_store(path.clone(), cloud_options, false).await?;
+
+    if cloud_location.version.is_some() {
+        polars_error::polars_bail!(
+            InvalidOperation:
+            "cannot write to a specific object version (path: '{}')",
+            path,
+        )
+    }
 
     Ok(CloudWriter::new(
         object_store,

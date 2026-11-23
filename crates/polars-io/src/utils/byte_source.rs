@@ -15,6 +15,8 @@ use polars_utils::aliases::InitHashMaps;
 use polars_utils::io::_limit_path_len_io_err;
 use polars_utils::mmap::MMapSemaphore;
 use polars_utils::pl_path::PlRefPath;
+#[cfg(feature = "cloud")]
+use polars_utils::pl_str::PlSmallStr;
 use tokio::sync::Semaphore;
 
 #[cfg(feature = "cloud")]
@@ -686,6 +688,7 @@ impl ByteSource for FileByteSource {
 pub struct ObjectStoreByteSource {
     store: PolarsObjectStore,
     path: ObjectStorePath,
+    version: Option<PlSmallStr>,
     config: FetchConfig,
 }
 
@@ -701,8 +704,12 @@ impl ObjectStoreByteSource {
         if path.scheme().is_none_or(|s| s.is_file()) {
             config.pipeline_window = PipelineWindow::Fixed;
         }
-        let (CloudLocation { prefix, .. }, mut store) =
-            build_object_store(path, cloud_options, false).await?;
+        let (
+            CloudLocation {
+                prefix, version, ..
+            },
+            mut store,
+        ) = build_object_store(path, cloud_options, false).await?;
         let path = object_path_from_str(&prefix)?;
 
         store.set_io_metrics(io_metrics);
@@ -710,6 +717,7 @@ impl ObjectStoreByteSource {
         Ok(Self {
             store,
             path,
+            version,
             config,
         })
     }
@@ -729,21 +737,31 @@ impl ByteSource for ObjectStoreByteSource {
     async fn get_size(&self) -> PolarsResult<usize> {
         Ok(self
             .store
-            .head(&self.path, self.concurrency_strategy())
+            .head(
+                &self.path,
+                self.version.as_deref(),
+                self.concurrency_strategy(),
+            )
             .await?
             .size as usize)
     }
 
     async fn get_suffix(&self, n: usize) -> PolarsResult<(Buffer<u8>, usize)> {
-        self.store.get_suffix(&self.path, n, self.config).await
+        self.store
+            .get_suffix(&self.path, self.version.as_deref(), n, self.config)
+            .await
     }
 
     async fn get_prefix(&self, n: usize) -> PolarsResult<(Buffer<u8>, usize)> {
-        self.store.get_prefix(&self.path, n, self.config).await
+        self.store
+            .get_prefix(&self.path, self.version.as_deref(), n, self.config)
+            .await
     }
 
     async fn get_range(&self, range: Range<usize>) -> PolarsResult<Buffer<u8>> {
-        self.store.get_range(&self.path, range, self.config).await
+        self.store
+            .get_range(&self.path, self.version.as_deref(), range, self.config)
+            .await
     }
 
     async fn get_ranges(
@@ -751,7 +769,7 @@ impl ByteSource for ObjectStoreByteSource {
         ranges: &mut [Range<usize>],
     ) -> PolarsResult<PlHashMap<usize, Buffer<u8>>> {
         self.store
-            .get_ranges_sort(&self.path, ranges, self.config)
+            .get_ranges_sort(&self.path, self.version.as_deref(), ranges, self.config)
             .await
     }
 }

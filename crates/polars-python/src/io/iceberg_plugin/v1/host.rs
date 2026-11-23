@@ -18,6 +18,7 @@ use polars_io_ext_ffi::common::{
 use polars_io_ext_ffi::iceberg_v1::{Host, StorageHandle};
 use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
+use polars_utils::pl_str::PlSmallStr;
 
 use crate::io::iceberg_plugin::metadata_cache::{ScopedMetadataCache, is_cacheable};
 
@@ -183,6 +184,7 @@ struct HostStorage {
 struct ResolvedLocation {
     store: PolarsObjectStore,
     path: object_store::path::Path,
+    version: Option<PlSmallStr>,
 }
 
 impl HostStorage {
@@ -192,8 +194,12 @@ impl HostStorage {
             url.scheme(),
             None | Some(CloudScheme::File | CloudScheme::FileNoHostname)
         );
-        let (CloudLocation { prefix, .. }, store) =
-            build_object_store(url, self.cloud_options.as_ref(), false).await?;
+        let (
+            CloudLocation {
+                prefix, version, ..
+            },
+            store,
+        ) = build_object_store(url, self.cloud_options.as_ref(), false).await?;
 
         // Object store paths have no `.`, `..` or empty segments, which local paths (e.g.
         // `/wh/./t/metadata/...` from a table location) can have. Object keys are kept as they
@@ -204,7 +210,11 @@ impl HostStorage {
             object_path_from_str(&prefix)?
         };
 
-        Ok(ResolvedLocation { store, path })
+        Ok(ResolvedLocation {
+            store,
+            path,
+            version,
+        })
     }
 }
 
@@ -279,11 +289,21 @@ unsafe extern "C" fn storage_get(
                 let to_ffi_err = |e| storage.io_error_kinds.to_ffi_err(e);
                 let loc = storage.resolve(&url).await.map_err(to_ffi_err)?;
                 let path = &loc.path;
+                let version = loc.version.as_deref();
 
                 loc.store
-                    .exec_with_rebuild_retry_on_err(
-                        |s| async move { s.get(path).await?.bytes().await },
-                    )
+                    .exec_with_rebuild_retry_on_err(|s| async move {
+                        s.get_opts(
+                            path,
+                            object_store::GetOptions {
+                                version: version.map(str::to_string),
+                                ..Default::default()
+                            },
+                        )
+                        .await?
+                        .bytes()
+                        .await
+                    })
                     .await
                     .map_err(to_ffi_err)
             };
@@ -315,7 +335,11 @@ unsafe extern "C" fn storage_head(
 
             let meta = loc
                 .store
-                .head(&loc.path, ConcurrencyStrategy::BytesBased)
+                .head(
+                    &loc.path,
+                    loc.version.as_deref(),
+                    ConcurrencyStrategy::BytesBased,
+                )
                 .await
                 .map_err(to_ffi_err)?;
 

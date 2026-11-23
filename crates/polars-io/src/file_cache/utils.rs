@@ -130,8 +130,9 @@ async fn init_entries_from_uri_list_impl(
                 FILE_CACHE.init_entry(
                     uri.clone(),
                     &|| {
-                        let CloudLocation { prefix, .. } =
-                            CloudLocation::new(uri.clone(), false).unwrap();
+                        let CloudLocation {
+                            prefix, version, ..
+                        } = CloudLocation::new(uri.clone(), false)?;
                         let cloud_path = object_path_from_str(&prefix)?;
                         let object_store = object_store.clone();
 
@@ -139,6 +140,7 @@ async fn init_entries_from_uri_list_impl(
                             uri: uri.clone(),
                             object_store,
                             cloud_path,
+                            version,
                         }))
                     },
                     file_cache_ttl,

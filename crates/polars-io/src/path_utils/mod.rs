@@ -307,6 +307,7 @@ async fn expand_path_cloud(
 
     use crate::cloud::object_path_from_str;
     let path_str = path.as_str();
+    let path_str_scheme = path.scheme();
 
     let (cloud_location, store) =
         crate::cloud::build_object_store(path.clone(), cloud_options, glob).await?;
@@ -319,17 +320,23 @@ async fn expand_path_cloud(
         // mean sending one network request per path serially (very slow).
         path.has_scheme() || path.as_std_path().is_file()
     } {
+        let mut out_path = format_path(
+            cloud_location.scheme,
+            &cloud_location.bucket,
+            prefix.as_ref(),
+        );
+
+        if cloud_location.version.is_some() {
+            // Keep the object version as given, e.g. `?versionId=<version>`.
+            let (without_version, _) =
+                crate::cloud::split_object_version(path_str_scheme, path_str);
+            out_path.push_str(&path_str[without_version.len()..]);
+        }
+
         (
             // A concrete file / prefix, not a LIST result, so no size is known.
             0,
-            vec![(
-                PlRefPath::new(format_path(
-                    cloud_location.scheme,
-                    &cloud_location.bucket,
-                    prefix.as_ref(),
-                )),
-                None,
-            )],
+            vec![(PlRefPath::new(out_path), None)],
         )
     } else {
         use futures::TryStreamExt;
@@ -479,7 +486,11 @@ pub async fn expand_paths_hive(
                         let region_end = offset + after_scheme[offset..].find(".amazonaws.com/")?;
 
                         // Do not convert if '?' (this can be query parameters for AWS presigned URLs).
-                        if after_scheme[..region_end].contains('/') || after_scheme.contains('?') {
+                        // A `versionId` query parameter alone selects an object version.
+                        let (without_version, _) =
+                            crate::cloud::split_object_version(Some(CloudScheme::S3), after_scheme);
+                        if after_scheme[..region_end].contains('/') || without_version.contains('?')
+                        {
                             return None;
                         }
 
@@ -514,7 +525,11 @@ pub async fn expand_paths_hive(
 
                 let sort_start_idx = out_paths.paths.len();
 
-                if glob && has_glob(path.as_bytes()) {
+                // The object version is not part of the glob pattern.
+                let (path_without_version, _) =
+                    crate::cloud::split_object_version(path.scheme(), path.as_str());
+
+                if glob && has_glob(path_without_version.as_bytes()) {
                     hive_idx_tracker.update(0, path_idx)?;
 
                     let iter = crate::async_glob(path.into_owned(), cloud_options.as_ref()).await?;

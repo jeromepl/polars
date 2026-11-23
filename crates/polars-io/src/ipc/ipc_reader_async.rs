@@ -28,6 +28,7 @@ pub struct IpcReaderAsync {
     store: PolarsObjectStore,
     cache_entry: Arc<FileCacheEntry>,
     path: Path,
+    version: Option<PlSmallStr>,
 }
 
 #[derive(Default, Clone)]
@@ -74,8 +75,12 @@ impl IpcReaderAsync {
     ) -> PolarsResult<IpcReaderAsync> {
         let cache_entry =
             init_entries_from_uri_list([uri.clone()].into_iter(), cloud_options).await?[0].clone();
-        let (CloudLocation { prefix, .. }, store) =
-            build_object_store(uri, cloud_options, false).await?;
+        let (
+            CloudLocation {
+                prefix, version, ..
+            },
+            store,
+        ) = build_object_store(uri, cloud_options, false).await?;
 
         let path = object_path_from_str(&prefix)?;
 
@@ -83,6 +88,7 @@ impl IpcReaderAsync {
             store,
             cache_entry,
             path,
+            version,
         })
     }
 
@@ -93,6 +99,7 @@ impl IpcReaderAsync {
             .store
             .get_suffix(
                 &self.path,
+                self.version.as_deref(),
                 cloud_footer_read_size(),
                 FetchConfig::random_access(),
             )
@@ -124,6 +131,7 @@ impl IpcReaderAsync {
                 .store
                 .get_range(
                     &self.path,
+                    self.version.as_deref(),
                     file_size - footer_len..file_size - tail.len(),
                     FetchConfig::random_access(),
                 )

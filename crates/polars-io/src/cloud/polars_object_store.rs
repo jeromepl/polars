@@ -7,7 +7,7 @@ use futures::{Stream, StreamExt as _, TryStreamExt as _};
 use hashbrown::hash_map::RawEntryMut;
 use object_store::client::{HttpError, HttpErrorKind};
 use object_store::path::Path;
-use object_store::{ObjectMeta, ObjectStore, ObjectStoreExt};
+use object_store::{ObjectMeta, ObjectStore};
 use polars_buffer::Buffer;
 use polars_core::config;
 use polars_core::prelude::{InitHashMaps, PlHashMap};
@@ -338,6 +338,7 @@ impl PolarsObjectStore {
     pub fn build_buffered_ranges_stream<'a, T: Iterator<Item = Range<usize>>>(
         &'a self,
         path: &'a Path,
+        version: Option<&'a str>,
         ranges: T,
         strategy: ConcurrencyStrategy,
     ) -> impl Stream<Item = PolarsResult<Buffer<u8>>> + use<'a, T> {
@@ -385,6 +386,7 @@ impl PolarsObjectStore {
                                     path,
                                     object_store::GetOptions {
                                         range: Some((range.start as u64..range.end as u64).into()),
+                                        version: version.map(str::to_string),
                                         ..Default::default()
                                     },
                                 )
@@ -434,6 +436,7 @@ impl PolarsObjectStore {
     pub async fn get_range(
         &self,
         path: &Path,
+        version: Option<&str>,
         range: Range<usize>,
         config: FetchConfig,
     ) -> PolarsResult<Buffer<u8>> {
@@ -444,9 +447,9 @@ impl PolarsObjectStore {
         let parts = split_range(range.clone(), Some(config.chunk_size));
 
         match config.strategy {
-            ConcurrencyStrategy::Legacy => self.get_range_legacy(path, range).await,
+            ConcurrencyStrategy::Legacy => self.get_range_legacy(path, version, range).await,
             ConcurrencyStrategy::Unbounded | ConcurrencyStrategy::BytesBased => self
-                .build_buffered_ranges_stream(path, parts, config.strategy)
+                .build_buffered_ranges_stream(path, version, parts, config.strategy)
                 .try_collect::<Vec<_>>()
                 .await
                 .map(|parts| {
@@ -463,7 +466,12 @@ impl PolarsObjectStore {
         }
     }
 
-    async fn get_range_legacy(&self, path: &Path, range: Range<usize>) -> PolarsResult<Buffer<u8>> {
+    async fn get_range_legacy(
+        &self,
+        path: &Path,
+        version: Option<&str>,
+        range: Range<usize>,
+    ) -> PolarsResult<Buffer<u8>> {
         if range.is_empty() {
             return Ok(Buffer::new());
         }
@@ -477,8 +485,17 @@ impl PolarsObjectStore {
                     .record_io_read(
                         range.len() as u64,
                         self.exec_with_rebuild_retry_on_err(|s| async move {
-                            s.get_range(path, range.start as u64..range.end as u64)
-                                .await
+                            s.get_opts(
+                                path,
+                                object_store::GetOptions {
+                                    range: Some((range.start as u64..range.end as u64).into()),
+                                    version: version.map(str::to_string),
+                                    ..Default::default()
+                                },
+                            )
+                            .await?
+                            .bytes()
+                            .await
                         }),
                     )
                     .await?;
@@ -492,8 +509,13 @@ impl PolarsObjectStore {
             let parts = tune_with_concurrency_budget(
                 parts.len().clamp(0, MAX_BUDGET_PER_REQUEST) as u32,
                 || {
-                    self.build_buffered_ranges_stream(path, parts, ConcurrencyStrategy::Legacy)
-                        .try_collect::<Vec<Buffer<u8>>>()
+                    self.build_buffered_ranges_stream(
+                        path,
+                        version,
+                        parts,
+                        ConcurrencyStrategy::Legacy,
+                    )
+                    .try_collect::<Vec<Buffer<u8>>>()
                 },
             )
             .await?;
@@ -513,6 +535,7 @@ impl PolarsObjectStore {
     pub async fn get_ranges_sort(
         &self,
         path: &Path,
+        version: Option<&str>,
         ranges: &mut [Range<usize>],
         config: FetchConfig,
     ) -> PolarsResult<PlHashMap<usize, Buffer<u8>>> {
@@ -529,8 +552,12 @@ impl PolarsObjectStore {
         let mut out = PlHashMap::with_capacity(ranges_len);
 
         // Build an inflight admission-aware stream over the merged ranges.
-        let mut stream =
-            self.build_buffered_ranges_stream(path, merged_ranges.iter().cloned(), config.strategy);
+        let mut stream = self.build_buffered_ranges_stream(
+            path,
+            version,
+            merged_ranges.iter().cloned(),
+            config.strategy,
+        );
 
         let mut current_offset = 0;
         let mut ends_iter = merged_ends.iter();
@@ -589,8 +616,16 @@ impl PolarsObjectStore {
     }
 
     // TODO: Refactor for updated concurrency strategy.
-    pub async fn download(&self, path: &Path, file: &mut tokio::fs::File) -> PolarsResult<()> {
-        let size = self.head(path, ConcurrencyStrategy::Unbounded).await?.size;
+    pub async fn download(
+        &self,
+        path: &Path,
+        version: Option<&str>,
+        file: &mut tokio::fs::File,
+    ) -> PolarsResult<()> {
+        let size = self
+            .head(path, version, ConcurrencyStrategy::Unbounded)
+            .await?
+            .size;
         let parts = split_range(0..size as usize, None);
 
         // TODO: Replace the legacy concurrency_budget call and switch to BytesBased inflight
@@ -598,8 +633,12 @@ impl PolarsObjectStore {
         tune_with_concurrency_budget(
             parts.len().clamp(0, MAX_BUDGET_PER_REQUEST) as u32,
             || async {
-                let mut stream =
-                    self.build_buffered_ranges_stream(path, parts, ConcurrencyStrategy::Unbounded);
+                let mut stream = self.build_buffered_ranges_stream(
+                    path,
+                    version,
+                    parts,
+                    ConcurrencyStrategy::Unbounded,
+                );
                 let mut len = 0;
                 while let Some(bytes) = stream.try_next().await? {
                     len += bytes.len();
@@ -628,6 +667,7 @@ impl PolarsObjectStore {
     pub async fn get_suffix(
         &self,
         path: &Path,
+        version: Option<&str>,
         n: usize,
         config: FetchConfig,
     ) -> PolarsResult<(Buffer<u8>, usize)> {
@@ -635,7 +675,7 @@ impl PolarsObjectStore {
 
         if n > 0 && self.suffix_range_supported() {
             match self
-                .try_get_with_size(path, SizedRange::Suffix(n), config.strategy)
+                .try_get_with_size(path, version, SizedRange::Suffix(n), config.strategy)
                 .await
             {
                 Ok(v) => return Ok(v),
@@ -653,7 +693,7 @@ impl PolarsObjectStore {
             }
         }
 
-        let size = self.head(path, config.strategy).await?.size as usize;
+        let size = self.head(path, version, config.strategy).await?.size as usize;
 
         // An empty object is rejected regardless of backend support, so it proves nothing.
         if suffix_rejected && size > 0 {
@@ -661,7 +701,7 @@ impl PolarsObjectStore {
         }
 
         let bytes = self
-            .get_range(path, size.saturating_sub(n)..size, config)
+            .get_range(path, version, size.saturating_sub(n)..size, config)
             .await?;
 
         Ok((bytes, size))
@@ -675,12 +715,13 @@ impl PolarsObjectStore {
     pub async fn get_prefix(
         &self,
         path: &Path,
+        version: Option<&str>,
         n: usize,
         config: FetchConfig,
     ) -> PolarsResult<(Buffer<u8>, usize)> {
         if n > 0 {
             match self
-                .try_get_with_size(path, SizedRange::Prefix(n), config.strategy)
+                .try_get_with_size(path, version, SizedRange::Prefix(n), config.strategy)
                 .await
             {
                 Err(e) if is_prefix_range_rejection(&e) => {},
@@ -688,8 +729,10 @@ impl PolarsObjectStore {
             }
         }
 
-        let size = self.head(path, config.strategy).await?.size as usize;
-        let bytes = self.get_range(path, 0..n.min(size), config).await?;
+        let size = self.head(path, version, config.strategy).await?.size as usize;
+        let bytes = self
+            .get_range(path, version, 0..n.min(size), config)
+            .await?;
 
         Ok((bytes, size))
     }
@@ -698,6 +741,7 @@ impl PolarsObjectStore {
     async fn try_get_with_size(
         &self,
         path: &Path,
+        version: Option<&str>,
         range: SizedRange,
         strategy: ConcurrencyStrategy,
     ) -> PolarsResult<(Buffer<u8>, usize)> {
@@ -705,19 +749,26 @@ impl PolarsObjectStore {
             ConcurrencyStrategy::BytesBased => {
                 let controller = self.get_or_init_concurrency();
                 let _permit = controller.acquire(range.len() as u64).await;
-                self.try_get_with_size_inner(path, range, Some(&**controller))
+                self.try_get_with_size_inner(path, version, range, Some(&**controller))
                     .await
             },
             ConcurrencyStrategy::Legacy => {
-                with_concurrency_budget(1, || self.try_get_with_size_inner(path, range, None)).await
+                with_concurrency_budget(1, || {
+                    self.try_get_with_size_inner(path, version, range, None)
+                })
+                .await
             },
-            ConcurrencyStrategy::Unbounded => self.try_get_with_size_inner(path, range, None).await,
+            ConcurrencyStrategy::Unbounded => {
+                self.try_get_with_size_inner(path, version, range, None)
+                    .await
+            },
         }
     }
 
     async fn try_get_with_size_inner(
         &self,
         path: &Path,
+        version: Option<&str>,
         range: SizedRange,
         controller: Option<&ConcurrencyController>,
     ) -> PolarsResult<(Buffer<u8>, usize)> {
@@ -741,6 +792,7 @@ impl PolarsObjectStore {
                         path,
                         object_store::GetOptions {
                             range: Some(range.into()),
+                            version: version.map(str::to_string),
                             ..Default::default()
                         },
                     )
@@ -786,30 +838,46 @@ impl PolarsObjectStore {
     pub async fn head(
         &self,
         path: &Path,
+        version: Option<&str>,
         strategy: ConcurrencyStrategy,
     ) -> PolarsResult<ObjectMeta> {
         match strategy {
             ConcurrencyStrategy::BytesBased => {
                 let controller = self.get_or_init_concurrency();
                 let _permit = controller.acquire(0).await;
-                self.head_inner(path, Some(&**controller)).await
+                self.head_inner(path, version, Some(&**controller)).await
             },
             ConcurrencyStrategy::Legacy => {
-                with_concurrency_budget(1, || self.head_inner(path, None)).await
+                with_concurrency_budget(1, || self.head_inner(path, version, None)).await
             },
-            ConcurrencyStrategy::Unbounded => self.head_inner(path, None).await,
+            ConcurrencyStrategy::Unbounded => self.head_inner(path, version, None).await,
         }
     }
 
     async fn head_inner(
         &self,
         path: &Path,
+        version: Option<&str>,
         controller: Option<&ConcurrencyController>,
     ) -> PolarsResult<ObjectMeta> {
         self.exec_with_rebuild_retry_on_err(|s| {
             async move {
                 let t0 = Instant::now();
-                let head_result = self.io_metrics().record_io_read(0, s.head(path)).await;
+                let head_result = self
+                    .io_metrics()
+                    .record_io_read(
+                        0,
+                        s.get_opts(
+                            path,
+                            object_store::GetOptions {
+                                head: true,
+                                version: version.map(str::to_string),
+                                ..Default::default()
+                            },
+                        ),
+                    )
+                    .await
+                    .map(|v| v.meta);
 
                 if head_result.is_err() {
                     let t0 = Instant::now();
@@ -824,6 +892,7 @@ impl PolarsObjectStore {
                                 path,
                                 object_store::GetOptions {
                                     range: Some((0..1).into()),
+                                    version: version.map(str::to_string),
                                     ..Default::default()
                                 },
                             ),

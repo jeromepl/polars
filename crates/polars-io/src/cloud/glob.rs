@@ -101,6 +101,46 @@ pub struct CloudLocation {
     pub prefix: String,
     /// The path components that need to be expanded.
     pub expansion: Option<PlSmallStr>,
+    /// The version of the object, if the URL selects one.
+    pub version: Option<PlSmallStr>,
+}
+
+/// Splits the object version off a cloud URL (or key). Returns the URL without the version, and
+/// the version. The syntax depends on the cloud:
+/// * AWS S3: `s3://bucket/key?versionId=<version>`
+/// * Azure: `az://container/key?versionid=<version>`
+/// * Google Cloud Storage: `gs://bucket/key#<generation>`
+///
+/// The `versionId` key is not case sensitive. Other URLs are returned unchanged.
+pub fn split_object_version(scheme: Option<CloudScheme>, url: &str) -> (&str, Option<&str>) {
+    let split = match scheme {
+        Some(
+            CloudScheme::S3
+            | CloudScheme::S3a
+            | CloudScheme::Abfs
+            | CloudScheme::Abfss
+            | CloudScheme::Adl
+            | CloudScheme::Az
+            | CloudScheme::Azure,
+        ) => url.rsplit_once('?').and_then(|(url, query)| {
+            let (key, version) = query.split_once('=')?;
+            (key.eq_ignore_ascii_case("versionId")
+                && !version.is_empty()
+                && !version.contains(['&', '/', '?', '#']))
+            .then_some((url, version))
+        }),
+        Some(CloudScheme::Gs | CloudScheme::Gcs) => {
+            url.rsplit_once('#').filter(|(_, generation)| {
+                !generation.is_empty() && generation.bytes().all(|b| b.is_ascii_digit())
+            })
+        },
+        _ => None,
+    };
+
+    match split {
+        Some((url, version)) => (url, Some(version)),
+        None => (url, None),
+    }
 }
 
 /// Splits an HTTP(S) URL into `scheme://authority` and the object path after it, if the object
@@ -166,6 +206,8 @@ impl CloudLocation {
             key.strip_prefix('/').unwrap_or(key)
         };
 
+        let (key, version) = split_object_version(path.scheme(), key);
+
         let (prefix, expansion) = if glob {
             let (prefix, expansion) = extract_prefix_expansion(key)?;
 
@@ -176,11 +218,21 @@ impl CloudLocation {
             (key.into(), None)
         };
 
+        if version.is_some() && (expansion.is_some() || key.is_empty() || key.ends_with('/')) {
+            polars_bail!(
+                ComputeError:
+                "an object version can only be given for a single object, not for a glob or \
+                directory (path: '{}')",
+                path,
+            )
+        }
+
         Ok(CloudLocation {
             scheme: path.scheme().unwrap_or(CloudScheme::File).as_str(),
             bucket: PlSmallStr::from_str(bucket),
             prefix: prefix.into_owned(),
             expansion,
+            version: version.map(PlSmallStr::from_str),
         })
     }
 }
@@ -233,6 +285,7 @@ pub async fn glob(
             bucket,
             prefix,
             expansion,
+            version: _,
         },
         store,
     ) = super::build_object_store(url, cloud_options, true).await?;
@@ -284,6 +337,7 @@ mod test {
                 bucket: "a".into(),
                 prefix: "b".into(),
                 expansion: None,
+                version: None,
             }
         );
         assert_eq!(
@@ -293,6 +347,7 @@ mod test {
                 bucket: "a".into(),
                 prefix: "b/".into(),
                 expansion: Some("^[^/]*\\.c$".into()),
+                version: None,
             }
         );
         assert_eq!(
@@ -302,6 +357,7 @@ mod test {
                 bucket: "".into(),
                 prefix: "/a/b".into(),
                 expansion: None,
+                version: None,
             }
         );
         assert_eq!(
@@ -311,6 +367,7 @@ mod test {
                 bucket: "".into(),
                 prefix: "/a/b".into(),
                 expansion: None,
+                version: None,
             }
         );
     }
@@ -382,6 +439,83 @@ mod test {
     }
 
     #[test]
+    fn test_split_object_version() {
+        fn split(url: &str) -> (&str, Option<&str>) {
+            split_object_version(PlRefPath::new(url).scheme(), url)
+        }
+
+        assert_eq!(split("s3://a/b?versionId=v1"), ("s3://a/b", Some("v1")));
+        assert_eq!(split("s3a://a/b?versionid=v1"), ("s3a://a/b", Some("v1")));
+        assert_eq!(split("az://a/b?versionid=v1"), ("az://a/b", Some("v1")));
+        assert_eq!(
+            split("abfss://c@a.dfs.core.windows.net/b?versionid=2025-01-01T00:00:00.0000000Z"),
+            (
+                "abfss://c@a.dfs.core.windows.net/b",
+                Some("2025-01-01T00:00:00.0000000Z")
+            )
+        );
+        assert_eq!(split("gs://a/b#123"), ("gs://a/b", Some("123")));
+        assert_eq!(split("gcs://a/b#123"), ("gcs://a/b", Some("123")));
+
+        // Not a version.
+        assert_eq!(split("s3://a/b"), ("s3://a/b", None));
+        assert_eq!(split("s3://a/b?"), ("s3://a/b?", None));
+        assert_eq!(split("s3://a/b?versionId="), ("s3://a/b?versionId=", None));
+        assert_eq!(split("s3://a/b?other=v1"), ("s3://a/b?other=v1", None));
+        assert_eq!(
+            split("s3://a/b?versionId=v1&other=1"),
+            ("s3://a/b?versionId=v1&other=1", None)
+        );
+        assert_eq!(split("s3://a/b?/c"), ("s3://a/b?/c", None));
+        assert_eq!(split("s3://a/b#123"), ("s3://a/b#123", None));
+        assert_eq!(split("gs://a/b#"), ("gs://a/b#", None));
+        assert_eq!(split("gs://a/b#v1"), ("gs://a/b#v1", None));
+        assert_eq!(
+            split("gs://a/b?versionId=v1"),
+            ("gs://a/b?versionId=v1", None)
+        );
+        assert_eq!(split("file:///a/b#123"), ("file:///a/b#123", None));
+        assert_eq!(split("/a/b?versionId=v1"), ("/a/b?versionId=v1", None));
+        assert_eq!(
+            split("https://a.com/b?versionId=v1"),
+            ("https://a.com/b?versionId=v1", None)
+        );
+    }
+
+    #[test]
+    fn test_cloud_location_version() {
+        for glob in [false, true] {
+            assert_eq!(
+                CloudLocation::new(PlRefPath::new("s3://a/b/c.parquet?versionId=v1"), glob)
+                    .unwrap(),
+                CloudLocation {
+                    scheme: "s3",
+                    bucket: "a".into(),
+                    prefix: "b/c.parquet".into(),
+                    expansion: None,
+                    version: Some("v1".into()),
+                }
+            );
+            assert_eq!(
+                CloudLocation::new(PlRefPath::new("gs://a/b/c.parquet#123"), glob).unwrap(),
+                CloudLocation {
+                    scheme: "gs",
+                    bucket: "a".into(),
+                    prefix: "b/c.parquet".into(),
+                    expansion: None,
+                    version: Some("123".into()),
+                }
+            );
+
+            // A version needs a single object.
+            assert!(CloudLocation::new(PlRefPath::new("s3://a/b/?versionId=v1"), glob).is_err());
+            assert!(CloudLocation::new(PlRefPath::new("s3://a?versionId=v1"), glob).is_err());
+        }
+
+        assert!(CloudLocation::new(PlRefPath::new("s3://a/*.parquet?versionId=v1"), true).is_err());
+    }
+
+    #[test]
     fn test_cloud_location_no_glob() {
         let cloud_location = CloudLocation::new(PlRefPath::new("s3://bucket/[*"), false).unwrap();
         assert_eq!(
@@ -391,6 +525,7 @@ mod test {
                 bucket: "bucket".into(),
                 prefix: "[*".into(),
                 expansion: None,
+                version: None,
             },
         )
     }
@@ -409,6 +544,7 @@ mod test {
                 bucket: "bucket".into(),
                 prefix: "%25".into(),
                 expansion: None,
+                version: None,
             }
         );
 
@@ -422,6 +558,7 @@ mod test {
                 bucket: "".into(),
                 prefix: "%25".into(),
                 expansion: None,
+                version: None,
             }
         );
     }
