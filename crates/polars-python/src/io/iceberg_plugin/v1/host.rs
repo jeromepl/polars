@@ -5,12 +5,12 @@ use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::sync::{Arc, Mutex};
 
-use object_store::ObjectStoreExt;
 use polars_core::runtime::ASYNC;
 use polars_error::{PolarsError, PolarsResult, polars_err};
 use polars_io::cloud::concurrency_config::ConcurrencyStrategy;
 use polars_io::cloud::{
-    CloudLocation, CloudOptions, PolarsObjectStore, build_object_store, object_path_from_str,
+    CloudLocation, CloudOptions, ObjectStoreLocation, PolarsObjectStore, build_object_store,
+    object_path_from_str,
 };
 use polars_io_ext_ffi::common::{
     FfiBuf, FfiError, FfiErrorKind, FfiFuture, FfiResult, FfiStr, FutureExt,
@@ -18,7 +18,6 @@ use polars_io_ext_ffi::common::{
 use polars_io_ext_ffi::iceberg_v1::{Host, StorageHandle};
 use polars_utils::async_utils::tokio_handle_ext::AbortOnDropHandle;
 use polars_utils::pl_path::{CloudScheme, PlRefPath};
-use polars_utils::pl_str::PlSmallStr;
 
 use crate::io::iceberg_plugin::metadata_cache::{ScopedMetadataCache, is_cacheable};
 
@@ -183,8 +182,7 @@ struct HostStorage {
 
 struct ResolvedLocation {
     store: PolarsObjectStore,
-    path: object_store::path::Path,
-    version: Option<PlSmallStr>,
+    location: ObjectStoreLocation,
 }
 
 impl HostStorage {
@@ -212,8 +210,7 @@ impl HostStorage {
 
         Ok(ResolvedLocation {
             store,
-            path,
-            version,
+            location: ObjectStoreLocation::new(path, version),
         })
     }
 }
@@ -288,21 +285,14 @@ unsafe extern "C" fn storage_get(
             let fetch = || async {
                 let to_ffi_err = |e| storage.io_error_kinds.to_ffi_err(e);
                 let loc = storage.resolve(&url).await.map_err(to_ffi_err)?;
-                let path = &loc.path;
-                let version = loc.version.as_deref();
+                let location = &loc.location;
 
                 loc.store
                     .exec_with_rebuild_retry_on_err(|s| async move {
-                        s.get_opts(
-                            path,
-                            object_store::GetOptions {
-                                version: version.map(str::to_string),
-                                ..Default::default()
-                            },
-                        )
-                        .await?
-                        .bytes()
-                        .await
+                        s.get_opts(&location.path, location.get_options())
+                            .await?
+                            .bytes()
+                            .await
                     })
                     .await
                     .map_err(to_ffi_err)
@@ -335,11 +325,7 @@ unsafe extern "C" fn storage_head(
 
             let meta = loc
                 .store
-                .head(
-                    &loc.path,
-                    loc.version.as_deref(),
-                    ConcurrencyStrategy::BytesBased,
-                )
+                .head(&loc.location, ConcurrencyStrategy::BytesBased)
                 .await
                 .map_err(to_ffi_err)?;
 

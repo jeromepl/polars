@@ -7,7 +7,7 @@ use polars_utils::pl_path::{CloudScheme, PlPath, PlRefPath};
 use polars_utils::pl_str::PlSmallStr;
 use regex::Regex;
 
-use super::CloudOptions;
+use super::{CloudOptions, ObjectStoreLocation};
 
 /// Converts a glob to regex form.
 ///
@@ -158,6 +158,14 @@ pub(crate) fn split_http_url(path: &PlPath) -> Option<(&str, &str)> {
 }
 
 impl CloudLocation {
+    /// The object at this location. Only valid without an expansion.
+    pub fn object_store_location(&self) -> PolarsResult<ObjectStoreLocation> {
+        Ok(ObjectStoreLocation::new(
+            super::object_path_from_str(&self.prefix)?,
+            self.version.clone(),
+        ))
+    }
+
     pub fn new(path: PlRefPath, glob: bool) -> PolarsResult<Self> {
         if let Some(scheme @ CloudScheme::Http | scheme @ CloudScheme::Https) = path.scheme() {
             // Http/s does not glob; the prefix is empty if the store is tied to the URL.

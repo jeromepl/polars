@@ -1,12 +1,11 @@
 use polars_core::runtime::ASYNC;
 use polars_error::{PolarsError, PolarsResult};
 use polars_utils::pl_path::PlRefPath;
-use polars_utils::pl_str::PlSmallStr;
 
 use super::metadata::FileVersion;
 use super::utils::last_modified_u64;
-use crate::cloud::PolarsObjectStore;
 use crate::cloud::concurrency_config::ConcurrencyStrategy;
+use crate::cloud::{ObjectStoreLocation, PolarsObjectStore};
 
 pub trait FileFetcher: Send + Sync {
     fn get_uri(&self) -> &PlRefPath;
@@ -81,8 +80,7 @@ impl FileFetcher for LocalFileFetcher {
 
 pub(super) struct CloudFileFetcher {
     pub(super) uri: PlRefPath,
-    pub(super) cloud_path: object_store::path::Path,
-    pub(super) version: Option<PlSmallStr>,
+    pub(super) location: ObjectStoreLocation,
     pub(super) object_store: PolarsObjectStore,
 }
 
@@ -96,11 +94,10 @@ impl FileFetcher for CloudFileFetcher {
     }
 
     fn fetch_metadata(&self) -> PolarsResult<RemoteMetadata> {
-        let metadata = ASYNC.block_in_place_on(self.object_store.head(
-            &self.cloud_path,
-            self.version.as_deref(),
-            ConcurrencyStrategy::Legacy,
-        ))?;
+        let metadata = ASYNC.block_in_place_on(
+            self.object_store
+                .head(&self.location, ConcurrencyStrategy::Legacy),
+        )?;
 
         Ok(RemoteMetadata {
             size: metadata.size,
@@ -122,9 +119,7 @@ impl FileFetcher for CloudFileFetcher {
                 .await
                 .map_err(PolarsError::from)?;
 
-            self.object_store
-                .download(&self.cloud_path, self.version.as_deref(), file)
-                .await
+            self.object_store.download(&self.location, file).await
         })
     }
 }

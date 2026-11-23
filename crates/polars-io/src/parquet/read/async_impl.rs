@@ -1,6 +1,5 @@
 //! Read parquet files in parallel from the Object Store without a third party crate.
 
-use object_store::path::Path as ObjectPath;
 use polars_arrow::datatypes::ArrowSchemaRef;
 use polars_buffer::Buffer;
 use polars_core::prelude::*;
@@ -11,17 +10,14 @@ use polars_parquet::parquet::{ENCRYPTED_PARQUET_MAGIC, FOOTER_SIZE, PARQUET_MAGI
 use polars_utils::pl_path::PlRefPath;
 
 use crate::cloud::concurrency_config::FetchConfig;
-use crate::cloud::{
-    CloudLocation, CloudOptions, PolarsObjectStore, build_object_store, object_path_from_str,
-};
+use crate::cloud::{CloudOptions, ObjectStoreLocation, PolarsObjectStore, build_object_store};
 use crate::configs::cloud_footer_read_size;
 use crate::parquet::encryption::{ParquetDecryption, file_decryption_properties};
 use crate::parquet::metadata::FileMetadataRef;
 
 pub struct ParquetObjectStore {
     store: PolarsObjectStore,
-    path: ObjectPath,
-    version: Option<PlSmallStr>,
+    location: ObjectStoreLocation,
     metadata: Option<FileMetadataRef>,
     schema: Option<ArrowSchemaRef>,
     decryption_properties: Option<Arc<FileDecryptionProperties>>,
@@ -33,18 +29,12 @@ impl ParquetObjectStore {
         options: Option<&CloudOptions>,
         metadata: Option<FileMetadataRef>,
     ) -> PolarsResult<Self> {
-        let (
-            CloudLocation {
-                prefix, version, ..
-            },
-            store,
-        ) = build_object_store(uri, options, false).await?;
-        let path = object_path_from_str(&prefix)?;
+        let (cloud_location, store) = build_object_store(uri, options, false).await?;
+        let location = cloud_location.object_store_location()?;
 
         Ok(ParquetObjectStore {
             store,
-            path,
-            version,
+            location,
             metadata,
             schema: None,
             decryption_properties: None,
@@ -66,8 +56,7 @@ impl ParquetObjectStore {
     /// Fetch and memoize the metadata of the parquet file.
     pub async fn get_metadata(&mut self) -> PolarsResult<&FileMetadataRef> {
         if self.metadata.is_none() {
-            let footer =
-                fetch_footer_bytes(&self.store, &self.path, self.version.as_deref()).await?;
+            let footer = fetch_footer_bytes(&self.store, &self.location).await?;
             self.metadata = Some(Arc::new(deserialize_metadata(
                 footer,
                 self.decryption_properties.as_ref(),
@@ -79,7 +68,7 @@ impl ParquetObjectStore {
     /// Decode only `FileMetaData.num_rows` from the remote footer.
     /// Not memoized. Used by `RowCounts` resolve mode.
     pub async fn num_rows_only(&mut self) -> PolarsResult<i64> {
-        let footer = fetch_footer_bytes(&self.store, &self.path, self.version.as_deref()).await?;
+        let footer = fetch_footer_bytes(&self.store, &self.location).await?;
         Ok(deserialize_num_rows(
             footer,
             self.decryption_properties.as_ref(),
@@ -120,15 +109,13 @@ fn read_i32le(reader: &mut &[u8]) -> Option<i32> {
 /// `fetch_footer_buf` strategy.
 async fn fetch_footer_bytes(
     store: &PolarsObjectStore,
-    path: &ObjectPath,
-    version: Option<&str>,
+    location: &ObjectStoreLocation,
 ) -> PolarsResult<Buffer<u8>> {
     let out_of_spec = |msg: &str| ParquetError::OutOfSpec(msg.to_string());
 
     let (prefetched, file_byte_length) = store
         .get_suffix(
-            path,
-            version,
+            location,
             cloud_footer_read_size(),
             FetchConfig::random_access(),
         )
@@ -170,8 +157,7 @@ async fn fetch_footer_bytes(
     // Fallback: footer larger than the prefetch; re-fetch the full footer.
     store
         .get_range(
-            path,
-            version,
+            location,
             file_byte_length
                 .checked_sub(footer_len)
                 .ok_or_else(|| out_of_spec("not enough bytes to contain parquet footer"))?

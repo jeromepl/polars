@@ -8,9 +8,7 @@ use polars_utils::pl_path::{CloudScheme, PlRefPath};
 use super::cache::{FILE_CACHE, get_env_file_cache_ttl};
 use super::entry::FileCacheEntry;
 use super::file_fetcher::{CloudFileFetcher, LocalFileFetcher};
-use crate::cloud::{
-    CloudLocation, CloudOptions, PolarsObjectStore, build_object_store, object_path_from_str,
-};
+use crate::cloud::{CloudLocation, CloudOptions, PolarsObjectStore, build_object_store};
 use crate::path_utils::{POLARS_TEMP_DIR_BASE_PATH, ensure_directory_init};
 
 pub static FILE_CACHE_PREFIX: LazyLock<PlRefPath> = LazyLock::new(|| {
@@ -130,17 +128,14 @@ async fn init_entries_from_uri_list_impl(
                 FILE_CACHE.init_entry(
                     uri.clone(),
                     &|| {
-                        let CloudLocation {
-                            prefix, version, ..
-                        } = CloudLocation::new(uri.clone(), false)?;
-                        let cloud_path = object_path_from_str(&prefix)?;
+                        let location =
+                            CloudLocation::new(uri.clone(), false)?.object_store_location()?;
                         let object_store = object_store.clone();
 
                         Ok(Arc::new(CloudFileFetcher {
                             uri: uri.clone(),
                             object_store,
-                            cloud_path,
-                            version,
+                            location,
                         }))
                     },
                     file_cache_ttl,

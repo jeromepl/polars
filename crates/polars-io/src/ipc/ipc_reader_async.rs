@@ -1,6 +1,5 @@
 use std::sync::Arc;
 
-use object_store::path::Path;
 use polars_arrow::io::ipc::read::{FileMetadata, OutOfSpecKind, get_row_count};
 use polars_buffer::Buffer;
 use polars_core::datatypes::IDX_DTYPE;
@@ -14,9 +13,7 @@ use polars_utils::pl_str::PlSmallStr;
 
 use crate::RowIndex;
 use crate::cloud::concurrency_config::FetchConfig;
-use crate::cloud::{
-    CloudLocation, CloudOptions, PolarsObjectStore, build_object_store, object_path_from_str,
-};
+use crate::cloud::{CloudOptions, ObjectStoreLocation, PolarsObjectStore, build_object_store};
 use crate::configs::cloud_footer_read_size;
 use crate::file_cache::{FileCacheEntry, init_entries_from_uri_list};
 use crate::predicates::PhysicalIoExpr;
@@ -27,8 +24,7 @@ use crate::shared::SerReader;
 pub struct IpcReaderAsync {
     store: PolarsObjectStore,
     cache_entry: Arc<FileCacheEntry>,
-    path: Path,
-    version: Option<PlSmallStr>,
+    location: ObjectStoreLocation,
 }
 
 #[derive(Default, Clone)]
@@ -75,20 +71,13 @@ impl IpcReaderAsync {
     ) -> PolarsResult<IpcReaderAsync> {
         let cache_entry =
             init_entries_from_uri_list([uri.clone()].into_iter(), cloud_options).await?[0].clone();
-        let (
-            CloudLocation {
-                prefix, version, ..
-            },
-            store,
-        ) = build_object_store(uri, cloud_options, false).await?;
-
-        let path = object_path_from_str(&prefix)?;
+        let (cloud_location, store) = build_object_store(uri, cloud_options, false).await?;
+        let location = cloud_location.object_store_location()?;
 
         Ok(Self {
             store,
             cache_entry,
-            path,
-            version,
+            location,
         })
     }
 
@@ -98,8 +87,7 @@ impl IpcReaderAsync {
         let (tail, file_size) = self
             .store
             .get_suffix(
-                &self.path,
-                self.version.as_deref(),
+                &self.location,
                 cloud_footer_read_size(),
                 FetchConfig::random_access(),
             )
@@ -130,8 +118,7 @@ impl IpcReaderAsync {
             let missing = self
                 .store
                 .get_range(
-                    &self.path,
-                    self.version.as_deref(),
+                    &self.location,
                     file_size - footer_len..file_size - tail.len(),
                     FetchConfig::random_access(),
                 )
