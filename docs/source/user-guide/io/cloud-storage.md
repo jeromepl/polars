@@ -33,6 +33,24 @@ be downloaded. The query evaluation is triggered by calling `collect`.
 
 {{code_block('user-guide/io/cloud-storage','scan_parquet_query',[])}}
 
+## Reading a specific object version
+
+If object versioning is enabled on the bucket, a specific version of an object can be read by adding
+the version to the path:
+
+| Provider             | Syntax                                         |
+| -------------------- | ---------------------------------------------- |
+| AWS S3               | `s3://bucket/path/to/file?versionId=<version>` |
+| Azure Blob Storage   | `az://container/path/file?versionid=<version>` |
+| Google Cloud Storage | `gs://bucket/path/to/file#<generation>`        |
+
+```python
+df = pl.read_parquet("s3://bucket/data.parquet?versionId=3HL4kqtJlcpXroDTDmJ.rmSpXd3dIbrHY")
+```
+
+A versioned path must point to a single object. Globs and directories are not supported, and it is
+not possible to write to a specific object version.
+
 ## Cloud authentication
 
 Polars is able to automatically load default credential configurations for some cloud providers. For
