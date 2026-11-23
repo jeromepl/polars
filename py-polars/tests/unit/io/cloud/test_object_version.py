@@ -73,19 +73,44 @@ def test_scan_s3_object_version(
     assert_frame_equal(out, dfs[-1])
 
 
-def test_read_s3_object_version(s3: CountingS3) -> None:
+@pytest.mark.parametrize(
+    ("read", "write"),
+    [
+        (pl.read_parquet, pl.DataFrame.write_parquet),
+        (pl.read_ipc, pl.DataFrame.write_ipc),
+        (pl.read_csv, pl.DataFrame.write_csv),
+        (pl.read_ndjson, pl.DataFrame.write_ndjson),
+    ],
+)
+def test_read_s3_object_version(
+    s3: CountingS3,
+    read: Callable[..., pl.DataFrame],
+    write: Callable[[pl.DataFrame, io.BytesIO], Any],
+) -> None:
     dfs = [pl.DataFrame({"a": [1, 2, 3]}), pl.DataFrame({"a": [4, 5]})]
-    version_ids = put_versions(s3, "data.parquet", dfs, pl.DataFrame.write_parquet)
+    version_ids = put_versions(s3, "data", dfs, write)
 
-    path = f"s3://bucket/data.parquet?versionId={version_ids[0]}"
+    for df, version_id in zip(dfs, version_ids, strict=True):
+        out = read(
+            f"s3://bucket/data?versionId={version_id}",
+            storage_options=s3.storage_options,
+        )
+        assert_frame_equal(out, df)
 
-    assert_frame_equal(
-        pl.read_parquet(path, storage_options=s3.storage_options), dfs[0]
-    )
-    assert_frame_equal(
-        pl.read_parquet(path, storage_options=s3.storage_options, use_pyarrow=False),
-        dfs[0],
-    )
+
+def test_read_parquet_metadata_s3_object_version(s3: CountingS3) -> None:
+    def write(df: pl.DataFrame, f: io.BytesIO) -> None:
+        df.write_parquet(f, metadata={"version": str(df.height)})
+
+    dfs = [pl.DataFrame({"a": [1, 2, 3]}), pl.DataFrame({"a": [4, 5]})]
+    version_ids = put_versions(s3, "data.parquet", dfs, write)
+
+    for df, version_id in zip(dfs, version_ids, strict=True):
+        metadata = pl.read_parquet_metadata(
+            f"s3://bucket/data.parquet?versionId={version_id}",
+            storage_options=s3.storage_options,
+        )
+        assert metadata["version"] == str(df.height)
 
 
 def test_scan_s3_object_version_include_file_paths(s3: CountingS3) -> None:
